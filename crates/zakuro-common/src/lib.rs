@@ -4,6 +4,7 @@ pub mod bits;
 pub mod hash;
 pub mod memory_map;
 pub mod result;
+pub mod trace;
 
 pub use result::{ResultCode, ResultValue};
 

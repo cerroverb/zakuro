@@ -32,7 +32,11 @@ const DOWN: u64 = 1 << 63;
 #[no_mangle]
 extern "C" fn second_display_touch(down: bool, x: c_uint, y: c_uint) {
     let packed = if down { DOWN | (u64::from(x) << 32) | u64::from(y) } else { 0 };
-    TOUCH.store(packed, Ordering::Relaxed);
+    let was = TOUCH.swap(packed, Ordering::Relaxed);
+    // the finger going down or up gets a time stamp, not each report while it's down
+    if (was ^ packed) & DOWN != 0 {
+        zakuro_common::trace::stamp(zakuro_common::trace::Kind::TouchRead, u64::from(down));
+    }
 }
 
 /// where a finger is on the panel, in pixels of its scanout

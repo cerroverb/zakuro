@@ -43,6 +43,9 @@ impl Gamepads {
         let reports = self.pro.reports();
         if let Some(gilrs) = &mut self.gilrs {
             while let Some(event) = gilrs.next_event() {
+                if let Some(what) = traced(&event.event) {
+                    zakuro_common::trace::input_read(event.time, what);
+                }
                 match event.event {
                     EventType::ButtonPressed(button, _) if !left_out(&gilrs.gamepad(event.id), &reports) => pressed.push(button),
                     EventType::Connected => {
@@ -106,6 +109,17 @@ impl Gamepads {
             sticks(&mut state, left, right);
         }
         state
+    }
+}
+
+/// what a controller's event is to the time stamps, a press 1, a release 0, a stick or trigger that moved 2,
+/// none for the rest, a button's change of value among them, which comes w/ each press and release
+fn traced(event: &EventType) -> Option<u64> {
+    match event {
+        EventType::ButtonPressed(..) => Some(1),
+        EventType::ButtonReleased(..) => Some(0),
+        EventType::AxisChanged(..) => Some(2),
+        _ => None,
     }
 }
 

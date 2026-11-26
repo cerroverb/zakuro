@@ -26,6 +26,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
+use zakuro_common::trace;
 use zakuro_common::Screen;
 use zakuro_core::{loader, Config, FrameOutcome, System};
 use zakuro_gpu::{layout, GpuScreen, Overlay, PresentError, RendererKind, ScreenImage, ScreenLayout};
@@ -165,6 +166,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
                 }
             }
         }
+        trace::finish();
         return;
     }
 
@@ -183,6 +185,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("zakuro: {error}");
     }
+    trace::finish();
 }
 
 /// opens a folder in the system's file manager
@@ -1335,6 +1338,7 @@ impl App {
             return;
         }
         let now = Instant::now();
+        trace::stamp(trace::Kind::StepBegin, now.saturating_duration_since(self.next_frame).as_nanos() as u64);
         if now > self.next_frame + CATCH_UP_LIMIT {
             self.next_frame = now;
         }
@@ -1398,6 +1402,7 @@ impl App {
         let unshown = if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
         if unshown {
             self.skipped += 1;
+            trace::stamp(trace::Kind::PresentSkipped, 0);
         } else {
             self.skipped = 0;
             let start = Instant::now();
@@ -1754,12 +1759,14 @@ impl App {
         let Some(backend) = &mut self.backend else { return };
         let (((top, top_width, top_height), top_gpu), ((bottom, bottom_width, bottom_height), bottom_gpu)) = (top, bottom);
         let ((right, right_width, right_height), right_gpu) = right;
+        trace::stamp(trace::Kind::PresentBegin, 0);
         let result = backend.present(
             ScreenImage { width: top_width, height: top_height, pixels: &top, gpu: top_gpu },
             ScreenImage { width: bottom_width, height: bottom_height, pixels: &bottom, gpu: bottom_gpu },
             ScreenImage { width: right_width, height: right_height, pixels: &right, gpu: right_gpu },
             &overlay,
         );
+        trace::stamp(trace::Kind::PresentDone, 0);
         match result {
             Ok(()) | Err(PresentError::OutOfDate) => {}
             Err(error) => {

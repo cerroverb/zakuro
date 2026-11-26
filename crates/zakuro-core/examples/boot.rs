@@ -377,6 +377,8 @@ fn main() {
     }
 
     let elapsed = start.elapsed();
+    // the last of the time stamps ZAKURO_TRACE=file asked for
+    zakuro_common::trace::finish();
     if let Some(path) = &wav {
         match write_wav(path, &audio) {
             Ok(()) => println!("wrote {} seconds of sound to {path}", audio.len() / zakuro_core::AUDIO_SAMPLE_RATE as usize),

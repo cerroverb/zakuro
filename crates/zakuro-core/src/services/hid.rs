@@ -1,5 +1,6 @@
 //! hid:USER, buttons, circle pad, touch screen and motion sensors
 
+use zakuro_common::trace;
 
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::{KObject, SharedMemory};
@@ -266,6 +267,9 @@ pub fn update(system: &mut System, input: InputState) {
     system.services.hid.pad_index = next;
 
     let tick = system.cpu.cycles;
+    // what the frame's input holds down goes in the trace whole, ZL and ZR too, which ir:rst reports
+    let held = u64::from((input.buttons | buttons).bits()) | u64::from(input.touch.is_some()) << 32;
+    trace::stamp(trace::Kind::HidSample, held);
     write_section_header(system, base + PAD_BASE, PAD, next, tick);
     // the buttons held now, past the header
     put32(system, base + PAD_BASE + 0x1C, buttons.bits());

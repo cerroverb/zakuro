@@ -22,6 +22,7 @@ pub mod state;
 use std::collections::{BTreeMap, BTreeSet};
 
 use zakuro_common::memory_map::*;
+use zakuro_common::trace;
 use zakuro_common::ConsoleModel;
 use zakuro_cpu::{Cpu, Exit};
 use zakuro_fs::Title;
@@ -324,6 +325,7 @@ impl System {
 
     /// runs one frame of emulation
     pub fn run_frame(&mut self) -> FrameOutcome {
+        trace::begin_frame(self.frames, self.cpu.cycles);
         // HID samples its inputs on its own, pressed or not
         let input = self.services.hid.input;
         self.idle_interrupted(false);
@@ -341,6 +343,7 @@ impl System {
         }
         self.next_frame_boundary = self.cpu.cycles + CYCLES_PER_FRAME;
         self.end_frame();
+        trace::stamp(trace::Kind::FrameEnd, self.cpu.cycles);
         FrameOutcome::Completed
     }
 
@@ -1067,6 +1070,7 @@ impl System {
         stride: u32,
         format: u32,
     ) {
+        trace::stamp(if screen == 0 { trace::Kind::SwapTop } else { trace::Kind::SwapBottom }, u64::from(left));
         self.gpu
             .set_framebuffer(screen, active, left, right, stride, format);
     }

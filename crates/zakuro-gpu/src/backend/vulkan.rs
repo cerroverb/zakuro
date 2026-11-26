@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use zakuro_common::trace;
 
 use super::vulkan_overlay::OverlayPainter;
 #[cfg(drm_lease)]
@@ -110,6 +111,8 @@ pub struct VulkanPresenter {
     shared: Option<Arc<SharedDevice>>,
     /// does a present wait for the display, like FIFO does
     waits: bool,
+    /// the window's presents so far, the number each goes by in the time stamps
+    presents: u64,
 
     command_pool: vk::CommandPool,
     command_buffers: Vec<vk::CommandBuffer>,
@@ -402,6 +405,7 @@ impl VulkanPresenter {
             gpu_sets,
             shared: ManuallyDrop::into_inner(shared),
             waits: true,
+            presents: 0,
             command_pool,
             command_buffers,
             image_available,
@@ -669,9 +673,12 @@ impl VulkanPresenter {
         let indices = [index];
         let present = vk::PresentInfoKHR::default().wait_semaphores(&wait).swapchains(&swapchains).image_indices(&indices);
         // safe bc the image was acquired this frame and its picture's submitted w/ the semaphore waited on
-        if let Err(error) = unsafe { self.swapchain_device.queue_present(self.queue, &present) } {
-            log::error!("presenting on the second display: {error}");
-            self.second.lose();
+        match unsafe { self.swapchain_device.queue_present(self.queue, &present) } {
+            Ok(_) => trace::stamp(trace::Kind::PanelQueued, self.presents),
+            Err(error) => {
+                log::error!("presenting on the second display: {error}");
+                self.second.lose();
+            }
         }
     }
 
@@ -926,6 +933,7 @@ impl Presenter for VulkanPresenter {
                 .wait_for_fences(&[fence], true, u64::MAX)
                 .map_err(vk_fail("waiting for a fence"))?;
         }
+        trace::stamp(trace::Kind::FenceDone, 0);
 
         let acquired = unsafe {
             self.swapchain_device.acquire_next_image(
@@ -947,6 +955,7 @@ impl Presenter for VulkanPresenter {
                 return Err(vk_fail("acquiring an image")(error));
             }
         };
+        trace::stamp(trace::Kind::Acquired, u64::from(image_index));
 
         // only reset the fence once we know we're going to submit
         unsafe {
@@ -958,7 +967,12 @@ impl Presenter for VulkanPresenter {
         // the second display's image, w/o waiting for one, the picture goes unshown there when none is free yet
         #[cfg(drm_lease)]
         let panel_image = match self.second.panel().map(|panel| panel.acquire(&self.swapchain_device, frame)) {
-            Some(Ok(index)) => index,
+            Some(Ok(index)) => {
+                if index.is_none() {
+                    trace::stamp(trace::Kind::PanelSkipped, 0);
+                }
+                index
+            }
             Some(Err(error)) => {
                 log::error!("acquiring an image of the second display: {error}");
                 self.second.lose();
@@ -1020,7 +1034,9 @@ impl Presenter for VulkanPresenter {
                 .queue_submit(self.queue, &[submit], fence)
                 .map_err(vk_fail("submitting"))?;
         }
+        trace::stamp(trace::Kind::Submitted, 0);
 
+        self.presents += 1;
         let swapchains = [self.swapchain];
         let indices = [image_index];
         let present = vk::PresentInfoKHR::default()
@@ -1028,6 +1044,9 @@ impl Presenter for VulkanPresenter {
             .swapchains(&swapchains)
             .image_indices(&indices);
         let result = unsafe { self.swapchain_device.queue_present(self.queue, &present) };
+        if result.is_ok() {
+            trace::stamp(trace::Kind::PresentQueued, self.presents);
+        }
         #[cfg(drm_lease)]
         self.present_panel(panel_image, frame);
 

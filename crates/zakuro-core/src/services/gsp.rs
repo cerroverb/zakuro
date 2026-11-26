@@ -1,6 +1,7 @@
 //! gsp::Gpu, the GPU service
 
 use zakuro_common::memory_map::{FCRAM_PADDR, PAGE_SIZE};
+use zakuro_common::trace;
 use zakuro_cpu::Bus;
 
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
@@ -168,6 +169,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let address = buffer.get(&mut system.memory, 1) & !7;
             let address = virtual_to_physical(system, address);
             let size = buffer.get(&mut system.memory, 2) & !3;
+            trace::stamp(trace::Kind::GxList, system.cpu.cycles);
             system.submit_command_list(address, size);
             signal_interrupt(system, InterruptId::P3d);
             buffer.reply(&mut system.memory, id, &[]);
@@ -551,6 +553,7 @@ fn execute_command(system: &mut System, command: GxCommand) {
         0x01 => {
             let address = virtual_to_physical(system, command.data[0] & !7);
             let size = command.data[1] & !3;
+            trace::stamp(trace::Kind::GxList, system.cpu.cycles);
             system.submit_command_list(address, size);
             signal_interrupt(system, InterruptId::P3d);
         }
@@ -578,6 +581,7 @@ fn execute_command(system: &mut System, command: GxCommand) {
         }
         // DisplayTransfer(input, output, input dim, output dim, flags)
         0x03 => {
+            trace::stamp(trace::Kind::GxTransfer, system.cpu.cycles);
             system.display_transfer(
                 virtual_to_physical(system, command.data[0]),
                 virtual_to_physical(system, command.data[1]),
