@@ -13,9 +13,10 @@ use std::ffi::c_char;
 use std::sync::mpsc;
 
 use ash::vk;
+use zakuro_common::trace;
 
 use super::drm_lease::{self, Output};
-use super::vulkan::{choose_format, create_pipeline, create_render_pass, fail, set_viewport, vk_fail, CONSTANTS, FRAGMENT_SPIRV, FRAG_CONSTANTS_OFFSET, FRAMES_IN_FLIGHT, VERT_CONSTANTS_OFFSET};
+use super::vulkan::{choose_format, create_pipeline, create_render_pass, fail, set_viewport, vk_fail, PresentWaiter, CONSTANTS, FRAGMENT_SPIRV, FRAG_CONSTANTS_OFFSET, FRAMES_IN_FLIGHT, VERT_CONSTANTS_OFFSET};
 use super::{layout, PresentError, ScreenLayout, ScreenOrientation};
 
 pub(super) struct Panel {
@@ -36,6 +37,8 @@ pub(super) struct Panel {
     finished: Vec<vk::Semaphore>,
     /// the way the screen's drawn to stand upright on the panel
     orientation: ScreenOrientation,
+    /// stamps the panel's presents as they show, when time stamps are taken and the device can wait for presents
+    waiter: Option<PresentWaiter>,
 }
 
 /// what the presenter's own setup hands the panel
@@ -48,6 +51,9 @@ pub(super) struct Device<'a> {
     pub queue_family: u32,
     pub device: &'a ash::Device,
     pub descriptor_layout: vk::DescriptorSetLayout,
+    /// what the time stamps wait for the panel's presents w/, and the number of the presenter's last present
+    pub present_wait: Option<&'a ash::khr::present_wait::Device>,
+    pub presents: u64,
 }
 
 impl Panel {
@@ -68,6 +74,7 @@ impl Panel {
             available: Vec::new(),
             finished: Vec::new(),
             orientation: ScreenOrientation::for_panel_rotation(output.rotation),
+            waiter: None,
         };
         match panel.build(device, output) {
             Ok(()) => Ok(panel),
@@ -208,6 +215,9 @@ impl Panel {
             let images = device.swapchain_device.get_swapchain_images(self.swapchain).map_err(vk_fail("getting the second display's images"))?;
             let mode_name = if present_mode == vk::PresentModeKHR::MAILBOX { "mailbox" } else { "fifo" };
             log::info!("the second display presents in {mode_name} mode w/ {} images", images.len());
+            self.waiter = device.present_wait.and_then(|present_wait| {
+                PresentWaiter::start(present_wait.clone(), self.swapchain, device.presents + 1, trace::Kind::PanelPresented)
+            });
             for image in images {
                 let view = device
                     .device
@@ -306,6 +316,8 @@ impl Panel {
     /// destroys what the panel made and gives the display back to the lease, the device must be idle,
     /// handles still null get skipped by Vulkan
     pub(super) fn destroy(&mut self, device: &Device) {
+        // nothing waits on the swapchain once it goes
+        self.waiter = None;
         // safe bc the device is idle and each handle is either null or made by the panel
         unsafe {
             for semaphore in self.available.drain(..).chain(self.finished.drain(..)) {

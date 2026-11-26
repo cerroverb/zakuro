@@ -2,6 +2,7 @@
 
 use std::ffi::CStr;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ash::vk;
@@ -33,6 +34,9 @@ const STEREO_CONSTANTS: u32 = 80;
 
 /// how many frames may be recorded b4 waiting on the oldest
 pub(super) const FRAMES_IN_FLIGHT: usize = 2;
+
+/// nanoseconds one wait for a present to show may take, the thread waiting looks whether it's still wanted in between
+const SHOWN_WAIT: u64 = 100_000_000;
 
 /// a whole image, as the area of it a screen takes and the bounds its samples stay inside, for the fragment shader
 const WHOLE: [f32; 8] = [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0];
@@ -111,8 +115,14 @@ pub struct VulkanPresenter {
     shared: Option<Arc<SharedDevice>>,
     /// does a present wait for the display, like FIFO does
     waits: bool,
-    /// the window's presents so far, the number each goes by in the time stamps
+    /// the window's presents so far, the number each goes by in the time stamps and w/ the display
     presents: u64,
+    /// what tells the time stamps when a present reached the display, when the device has it (see Timing), the window
+    /// takes the display's own times where there are both
+    display_timing: Option<ash::google::display_timing::Device>,
+    present_wait: Option<ash::khr::present_wait::Device>,
+    /// stamps the window's presents as they show, when it's present_wait that tells
+    waiter: Option<PresentWaiter>,
 
     command_pool: vk::CommandPool,
     command_buffers: Vec<vk::CommandBuffer>,
@@ -200,14 +210,18 @@ impl VulkanPresenter {
         // ZAKURO_COPY_SCREENS keeps the copies
         let copy = std::env::var_os("ZAKURO_COPY_SCREENS").is_some();
         let swapchain_extension = [ash::khr::swapchain::NAME.as_ptr()];
+        let timing = Timing::offered(&instance, physical_device);
         let shared = if copy || !can_render(&instance, physical_device, queue_family) {
             None
         } else {
-            render_device(&entry, &instance, physical_device, queue_family, &swapchain_extension)
+            let extensions: Vec<_> = swapchain_extension.into_iter().chain(timing.extensions()).collect();
+            render_device(&entry, &instance, physical_device, queue_family, &extensions, timing.present_wait)
                 .inspect_err(|error| log::warn!("could not make a device to share with the renderer, {error}"))
                 .ok()
                 .map(Arc::new)
         };
+        // a device of the presenter's own shows each screen a present late, nothing worth timing
+        let timing = if shared.is_some() { timing } else { Timing::default() };
         // not destroyed on the way out of a failure below, which leaves what was made from it, like everything else here does
         let shared = ManuallyDrop::new(shared);
         let device = match shared.as_deref() {
@@ -229,6 +243,8 @@ impl VulkanPresenter {
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let sharing = if shared.is_some() { ", the renderer's device too" } else { "" };
         log::info!("Vulkan on {}{sharing}", name.to_string_lossy());
+        let display_timing = timing.display_timing.then(|| ash::google::display_timing::Device::new(&instance, &device));
+        let present_wait = timing.present_wait.then(|| ash::khr::present_wait::Device::new(&instance, &device));
 
         let swapchain_device = ash::khr::swapchain::Device::new(&instance, &device);
         let surface_format = choose_format(&surface_instance, physical_device, surface)?;
@@ -406,6 +422,9 @@ impl VulkanPresenter {
             shared: ManuallyDrop::into_inner(shared),
             waits: true,
             presents: 0,
+            display_timing,
+            present_wait,
+            waiter: None,
             command_pool,
             command_buffers,
             image_available,
@@ -509,6 +528,8 @@ impl VulkanPresenter {
             .clipped(true)
             .old_swapchain(old);
 
+        // nothing waits on the old swapchain while it's replaced
+        self.waiter = None;
         let swapchain = unsafe { self.swapchain_device.create_swapchain(&info, None) }
             .map_err(vk_fail("creating the swapchain"))?;
 
@@ -519,6 +540,9 @@ impl VulkanPresenter {
 
         self.swapchain = swapchain;
         self.extent = extent;
+        if let (None, Some(present_wait)) = (&self.display_timing, &self.present_wait) {
+            self.waiter = PresentWaiter::start(present_wait.clone(), swapchain, self.presents + 1, trace::Kind::Presented);
+        }
 
         let images = unsafe { self.swapchain_device.get_swapchain_images(swapchain) }
             .map_err(vk_fail("getting swapchain images"))?;
@@ -661,6 +685,8 @@ impl VulkanPresenter {
             queue_family: self.queue_family,
             device: &self.device,
             descriptor_layout: self.descriptor_layout,
+            present_wait: self.present_wait.as_ref(),
+            presents: self.presents,
         }
     }
 
@@ -671,13 +697,42 @@ impl VulkanPresenter {
         let wait = [panel.finished(frame)];
         let swapchains = [panel.swapchain()];
         let indices = [index];
-        let present = vk::PresentInfoKHR::default().wait_semaphores(&wait).swapchains(&swapchains).image_indices(&indices);
+        let ids = [self.presents];
+        let mut present_id = vk::PresentIdKHR::default().present_ids(&ids);
+        let mut present = vk::PresentInfoKHR::default().wait_semaphores(&wait).swapchains(&swapchains).image_indices(&indices);
+        if self.present_wait.is_some() {
+            present = present.push_next(&mut present_id);
+        }
         // safe bc the image was acquired this frame and its picture's submitted w/ the semaphore waited on
         match unsafe { self.swapchain_device.queue_present(self.queue, &present) } {
             Ok(_) => trace::stamp(trace::Kind::PanelQueued, self.presents),
             Err(error) => {
                 log::error!("presenting on the second display: {error}");
                 self.second.lose();
+            }
+        }
+    }
+
+    /// stamps the window's presents the display says it showed since the last call, at the times it gives for them
+    fn stamp_shown(&mut self) {
+        let Some(display_timing) = &self.display_timing else { return };
+        let mut shown = [vk::PastPresentationTimingGOOGLE::default(); 8];
+        let mut count = shown.len() as u32;
+        // safe bc the swapchain is alive and shown has room for count of them
+        let result = unsafe {
+            (display_timing.fp().get_past_presentation_timing_google)(self.device.handle(), self.swapchain, &mut count, shown.as_mut_ptr())
+        };
+        match result {
+            vk::Result::SUCCESS | vk::Result::INCOMPLETE => {
+                for timing in &shown[..count as usize] {
+                    trace::stamp_at(timing.actual_present_time, trace::Kind::Presented, u64::from(timing.present_id));
+                }
+            }
+            // the swapchain is about to be made again
+            vk::Result::ERROR_OUT_OF_DATE_KHR => {}
+            error => {
+                log::warn!("asking when the window's presents showed: {error}, their time stamps stop");
+                self.display_timing = None;
             }
         }
     }
@@ -1037,16 +1092,27 @@ impl Presenter for VulkanPresenter {
         trace::stamp(trace::Kind::Submitted, 0);
 
         self.presents += 1;
+        let ids = [self.presents];
+        let times = [vk::PresentTimeGOOGLE::default().present_id(self.presents as u32)];
+        let mut present_id = vk::PresentIdKHR::default().present_ids(&ids);
+        let mut present_times = vk::PresentTimesInfoGOOGLE::default().times(&times);
         let swapchains = [self.swapchain];
         let indices = [image_index];
-        let present = vk::PresentInfoKHR::default()
+        let mut present = vk::PresentInfoKHR::default()
             .wait_semaphores(&signal[..1])
             .swapchains(&swapchains)
             .image_indices(&indices);
+        // the present goes w/ its number to whichever tells when it shows
+        if self.display_timing.is_some() {
+            present = present.push_next(&mut present_times);
+        } else if self.present_wait.is_some() {
+            present = present.push_next(&mut present_id);
+        }
         let result = unsafe { self.swapchain_device.queue_present(self.queue, &present) };
         if result.is_ok() {
             trace::stamp(trace::Kind::PresentQueued, self.presents);
         }
+        self.stamp_shown();
         #[cfg(drm_lease)]
         self.present_panel(panel_image, frame);
 
@@ -1095,6 +1161,7 @@ impl Presenter for VulkanPresenter {
 
 impl Drop for VulkanPresenter {
     fn drop(&mut self) {
+        self.waiter = None;
         #[cfg(drm_lease)]
         {
             let mut second = std::mem::take(&mut self.second);
@@ -1147,6 +1214,98 @@ impl Drop for VulkanPresenter {
 }
 
 // setup helpers
+
+/// which of the device extensions that tell when a present reached the display a GPU has, for the time stamps
+/// VK_GOOGLE_display_timing hands back the display's own time for each present,
+/// VK_KHR_present_wait (w/ VK_KHR_present_id) only returns once a present is shown
+#[derive(Clone, Copy, Default)]
+struct Timing {
+    display_timing: bool,
+    present_wait: bool,
+}
+
+impl Timing {
+    /// what the GPU has of them, nothing unless time stamps are taken, so the device is made as always w/o them
+    /// logged, since no tool sees the layers a game runs under
+    fn offered(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Timing {
+        if !trace::on() {
+            return Timing::default();
+        }
+        // safe bc it's a query on a GPU of the instance
+        let available = unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+        let has = |name: &CStr| available.iter().any(|extension| extension.extension_name_as_c_str() == Ok(name));
+        let display_timing = has(ash::google::display_timing::NAME);
+        let waits = has(ash::khr::present_id::NAME) && has(ash::khr::present_wait::NAME);
+        let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+        let mut present_wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
+        if waits {
+            let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut present_id).push_next(&mut present_wait);
+            // safe for the same reason, w/ a chain of structs that live as long
+            unsafe { instance.get_physical_device_features2(physical, &mut features) };
+        }
+        let present_wait = present_id.present_id == vk::TRUE && present_wait.present_wait == vk::TRUE;
+        log::info!(
+            "to tell when a present shows the GPU has VK_GOOGLE_display_timing: {display_timing}, VK_KHR_present_wait: {present_wait}, VK_EXT_present_timing: {}",
+            has(c"VK_EXT_present_timing")
+        );
+        Timing { display_timing, present_wait }
+    }
+
+    /// the device extensions to ask for
+    fn extensions(self) -> impl Iterator<Item = *const std::ffi::c_char> {
+        let display_timing = self.display_timing.then_some(ash::google::display_timing::NAME);
+        let present_wait = self.present_wait.then_some([ash::khr::present_id::NAME, ash::khr::present_wait::NAME]);
+        display_timing.into_iter().chain(present_wait.into_iter().flatten()).map(CStr::as_ptr)
+    }
+}
+
+/// stamps a swapchain's presents as they reach the display, on a thread of its own that waits for each w/
+/// VK_KHR_present_wait, by the number the presenter gave it
+/// whoever destroys or replaces the swapchain drops this first, which ends the thread
+pub(super) struct PresentWaiter {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PresentWaiter {
+    /// starts at the present numbered first and stamps each as kind, None when the thread couldn't start
+    pub(super) fn start(present_wait: ash::khr::present_wait::Device, swapchain: vk::SwapchainKHR, first: u64, kind: trace::Kind) -> Option<PresentWaiter> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("present wait".to_owned())
+            .spawn(move || {
+                let mut next = first;
+                while !stopped.load(Ordering::Relaxed) {
+                    // safe bc the swapchain lives till this thread is joined
+                    match unsafe { present_wait.wait_for_present(swapchain, next, SHOWN_WAIT) } {
+                        // a present dropped for a newer one counts as shown when that one is
+                        Ok(()) | Err(vk::Result::SUBOPTIMAL_KHR) => {
+                            trace::stamp(kind, next);
+                            next += 1;
+                        }
+                        Err(vk::Result::TIMEOUT) => {}
+                        Err(error) => {
+                            log::warn!("waiting for a present to show: {error}, their time stamps stop");
+                            return;
+                        }
+                    }
+                }
+            })
+            .inspect_err(|error| log::error!("could not start the thread that waits for presents to show: {error}"))
+            .ok()?;
+        Some(PresentWaiter { stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for PresentWaiter {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if self.thread.take().is_some_and(|thread| thread.join().is_err()) {
+            log::warn!("the thread that waits for presents to show panicked");
+        }
+    }
+}
 
 fn pick_device(
     instance: &ash::Instance,

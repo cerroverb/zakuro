@@ -5885,7 +5885,8 @@ pub(crate) fn can_render(instance: &ash::Instance, device: vk::PhysicalDevice, f
     families.get(family as usize).is_some_and(|f| f.queue_flags.contains(both)) && renders_on(instance, device)
 }
 
-/// a device the renderer draws w/, on a GPU can_render or pick chose, w/ the extensions given besides its own
+/// a device the renderer draws w/, on a GPU can_render or pick chose, w/ the extensions given besides its own,
+/// present_wait says VK_KHR_present_id and VK_KHR_present_wait are among them, whose features get turned on then
 /// it owns the instance from then on and destroys it when it goes, the instance stays the caller's when it fails
 pub(crate) fn render_device(
     entry: &ash::Entry,
@@ -5893,6 +5894,7 @@ pub(crate) fn render_device(
     physical: vk::PhysicalDevice,
     family: u32,
     extra: &[*const std::ffi::c_char],
+    present_wait: bool,
 ) -> Result<SharedDevice, String> {
     let priorities = [1.0];
     let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
@@ -5936,6 +5938,11 @@ pub(crate) fn render_device(
     }
     if dynamic.logic_op {
         info = info.push_next(&mut logic_op_state);
+    }
+    let mut present_id_feature = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+    let mut present_wait_feature = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+    if present_wait {
+        info = info.push_next(&mut present_id_feature).push_next(&mut present_wait_feature);
     }
     // safe bc the caller checked the device has all of this
     let device = unsafe { instance.create_device(physical, &info, None) }.map_err(vk_error("create a device"))?;
@@ -5984,7 +5991,7 @@ pub(crate) fn own_device() -> Result<SharedDevice, String> {
     let entry = crate::instance::entry().map_err(|e| format!("no Vulkan loader, {e}"))?;
     let app = vk::ApplicationInfo::default().application_name(c"zakuro").api_version(vk::API_VERSION_1_3);
     let instance = crate::instance::new(&entry, &app, &[]).map_err(vk_error("create an instance"))?;
-    let made = pick(&instance).and_then(|(physical, family)| render_device(&entry, &instance, physical, family, &[]));
+    let made = pick(&instance).and_then(|(physical, family)| render_device(&entry, &instance, physical, family, &[], false));
     if made.is_err() {
         // safe bc nothing made from the instance is left
         unsafe { instance.destroy_instance(None) };
