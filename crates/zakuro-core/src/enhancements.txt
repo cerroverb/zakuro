@@ -10,6 +10,29 @@
 # faster too, which the note says where the code's author said so or where
 # it showed in testing. turning an enhancement off puts back what its code
 # changed, so a game goes back to its own frame rate.
+# an enhancement without a name behind it is not from that thread. it changes
+# the game's own code, and a comment above it says what each line does.
+
+# Resident Evil: The Mercenaries 3D runs the command list of a frame on the
+# GPU at the start of the next frame and shows its picture at the end of that
+# one. only its first frame takes another function (0x0069ECCC), which runs
+# the frame's list at once, waits for it and shows the buffer it drew.
+# 0069FB24 sends every frame there (beq to b).
+# 0069EE54 to 0069EE64 keep that function's wait for a vertical blank to the
+#   first frame. the five words are add r0, r5, #0x6C00, ldrb r0, [r0, #0xE4],
+#   cmp r0, #0, moveq r0, r4 and bleq 0x007A519C. the byte they read is the
+#   flag the game sets after its first frame.
+# 006A0400 clears the list a frame is about to fill (bl 0x007A29C8). it is
+#   empty already unless the enhancement was turned on during play.
+= 0004000000035900 Resident Evil: The Mercenaries 3D (USA)
+Early picture | rev0 | | Each picture is shown at the end of the frame that drew it, one frame earlier than the game shows it by itself. Turning it on during play skips one picture, turning it off repeats one.
+0069FB24 EA000010
+0069EE54 E2850B1B
+0069EE58 E5D000E4
+0069EE5C E3500000
+0069EE60 01A00004
+0069EE64 0B0418CC
+006A0400 EB040970
 
 = 0004000000054000 Super Mario 3D Land (USA)
 60 FPS | rev0 | Hazerou | The whole game runs twice as fast with it.
