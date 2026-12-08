@@ -11,12 +11,33 @@
 
 use std::ffi::c_char;
 use std::sync::mpsc;
+use std::time::Duration;
 
 use ash::vk;
 
 use super::drm_lease::{self, Output};
 use super::vulkan::{choose_format, create_pipeline, create_render_pass, fail, set_viewport, vk_fail, CONSTANTS, FRAGMENT_SPIRV, FRAG_CONSTANTS_OFFSET, FRAMES_IN_FLIGHT, VERT_CONSTANTS_OFFSET};
-use super::{layout, PresentError, ScreenLayout, ScreenOrientation};
+use super::{layout, GpuScreen, PresentError, ScreenFilter, ScreenLayout, ScreenOrientation};
+
+/// a picture of the bottom screen as the panel draws it, two that are equal look the same on it
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Picture {
+    pub screen: GpuScreen,
+    pub filter: ScreenFilter,
+    pub integer: bool,
+}
+
+/// what became of a frame's picture of the bottom screen
+pub(super) enum Outcome {
+    Queued,
+    /// no image of the panel was free
+    LeftOut,
+    /// the panel has the same picture already
+    NotNew,
+}
+
+/// how many pictures the log's line on the panel covers
+const TALLIED: u32 = 600;
 
 pub(super) struct Panel {
     display_instance: ash::khr::display::Instance,
@@ -36,6 +57,11 @@ pub(super) struct Panel {
     finished: Vec<vk::Semaphore>,
     /// the way the screen's drawn to stand upright on the panel
     orientation: ScreenOrientation,
+    /// the picture the panel was given last, w/ ZAKURO_SECOND_DISPLAY_NEW_ONLY one equal to it isn't given again
+    queued: Option<Picture>,
+    /// pictures queued, left out and not new since the log's last line, and the longest the panel's calls took for one
+    tally: [u32; 3],
+    slowest: Duration,
 }
 
 /// what the presenter's own setup hands the panel
@@ -68,6 +94,9 @@ impl Panel {
             available: Vec::new(),
             finished: Vec::new(),
             orientation: ScreenOrientation::for_panel_rotation(output.rotation),
+            queued: None,
+            tally: [0; 3],
+            slowest: Duration::ZERO,
         };
         match panel.build(device, output) {
             Ok(()) => Ok(panel),
@@ -251,6 +280,32 @@ impl Panel {
         }
     }
 
+    /// does the panel have this picture already, the one it was given last
+    pub(super) fn has(&self, picture: Option<Picture>) -> bool {
+        picture.is_some() && picture == self.queued
+    }
+
+    /// the panel was given a picture, none when it isn't one of the renderer's, which may change w/o telling
+    pub(super) fn given(&mut self, picture: Option<Picture>) {
+        self.queued = picture;
+    }
+
+    /// counts what became of a frame's picture and how long the panel's calls took for it,
+    /// RUST_LOG=zakuro::panel=debug logs the counts every TALLIED pictures
+    pub(super) fn count(&mut self, outcome: Outcome, took: Duration) {
+        self.tally[outcome as usize] += 1;
+        self.slowest = self.slowest.max(took);
+        if self.tally.iter().sum::<u32>() >= TALLIED {
+            let [queued, left_out, not_new] = std::mem::take(&mut self.tally);
+            let slowest = std::mem::take(&mut self.slowest);
+            log::debug!(
+                target: "zakuro::panel",
+                "the second display took {queued} of {TALLIED} pictures, {left_out} found no free image and {not_new} were not new, its calls took {:.2} ms at most",
+                slowest.as_secs_f64() * 1e3
+            );
+        }
+    }
+
     pub(super) fn available(&self, frame: usize) -> vk::Semaphore {
         self.available[frame]
     }
@@ -378,6 +433,10 @@ impl SecondDisplay {
 
     pub(super) fn panel(&self) -> Option<&Panel> {
         self.panel.as_ref()
+    }
+
+    pub(super) fn panel_mut(&mut self) -> Option<&mut Panel> {
+        self.panel.as_mut()
     }
 
     pub(super) fn lose(&mut self) {

@@ -82,6 +82,27 @@ impl Backend {
         }
     }
 
+    /// when the window's picture was last handed to the display, the Vulkan presenter knows
+    pub fn handed_over(&self) -> Option<std::time::Instant> {
+        match self {
+            Backend::Vulkan(presenter) => Some(presenter.handed_over()),
+            _ => None,
+        }
+    }
+
+    /// can the display be waited on to show a picture, the Vulkan presenter's can on a device w/ VK_KHR_present_wait
+    pub fn reports_shown(&self) -> bool {
+        matches!(self, Backend::Vulkan(presenter) if presenter.reports_shown())
+    }
+
+    /// waits till the display shows a picture handed to it, `timeout` at most, see VulkanPresenter::wait_shown
+    pub fn wait_shown(&mut self, timeout: std::time::Duration) -> Option<(std::time::Instant, u64)> {
+        match self {
+            Backend::Vulkan(presenter) => presenter.wait_shown(timeout),
+            _ => None,
+        }
+    }
+
     /// the Vulkan presenter's device, for the renderer to draw on so the screens get shown straight from it, when the two can share one
     pub fn shared_device(&self) -> Option<std::sync::Arc<SharedDevice>> {
         match self {
@@ -130,6 +151,14 @@ impl Backend {
     pub fn second_display_touch(&self) -> Option<(u16, u16)> {
         match self {
             Backend::Vulkan(presenter) => presenter.second_display_touch(),
+            _ => None,
+        }
+    }
+
+    /// where a finger went down on the second display's bottom screen since the last call, lifted again by now or not
+    pub fn second_display_tapped(&self) -> Option<(u16, u16)> {
+        match self {
+            Backend::Vulkan(presenter) => presenter.second_display_tapped(),
             _ => None,
         }
     }

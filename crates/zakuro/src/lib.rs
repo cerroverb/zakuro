@@ -10,6 +10,7 @@ mod input;
 mod library;
 mod menus;
 mod microphone;
+mod pace;
 mod present;
 mod pro_controller;
 mod recompile;
@@ -27,11 +28,12 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use zakuro_common::Screen;
+use zakuro_core::services::hid::PadState;
 use zakuro_core::{loader, Config, FrameOutcome, System};
 use zakuro_gpu::{layout, GpuScreen, Overlay, PresentError, RendererKind, ScreenImage, ScreenLayout};
 
 use gui::Gui;
-use input::Keyboard;
+use input::{Keyboard, Taps};
 use library::Library;
 use menus::{Action, Menus};
 use present::Backend;
@@ -125,6 +127,11 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         cursor: (0.0, 0.0),
         last_title_update: Instant::now(),
         next_frame: Instant::now(),
+        pace: display_pace(),
+        speed: 1.0,
+        shows_all: std::env::var_os("ZAKURO_PRESENT_UNQUEUED").is_some(),
+        taps: kept_taps(),
+        pad_pressed: PadState::default(),
         skipped: 0,
         shown: 0,
         spent: Spent::default(),
@@ -182,6 +189,34 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
     event_loop.set_control_flow(ControlFlow::Poll);
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("zakuro: {error}");
+    }
+}
+
+/// how long b4 its refresh a frame started by the display is done, in ms, unless ZAKURO_DISPLAY_PACE_MARGIN says
+const PACE_MARGIN: f64 = 3.0;
+
+/// ZAKURO_DISPLAY_PACE starts frames by the display's refresh (see pace), each done ZAKURO_DISPLAY_PACE_MARGIN ms b4 it
+fn display_pace() -> Option<pace::DisplayPace> {
+    std::env::var_os("ZAKURO_DISPLAY_PACE")?;
+    let margin = match std::env::var("ZAKURO_DISPLAY_PACE_MARGIN") {
+        Err(std::env::VarError::NotPresent) => PACE_MARGIN,
+        given => given.ok().and_then(|ms| ms.parse().ok()).filter(|ms| (0.0..=100.0).contains(ms)).unwrap_or_else(|| {
+            log::warn!("ZAKURO_DISPLAY_PACE_MARGIN takes a number of ms from 0 to 100, the margin is {PACE_MARGIN} ms");
+            PACE_MARGIN
+        }),
+    };
+    Some(pace::DisplayPace::new(FRAME_TIME, Duration::from_secs_f64(margin / 1e3)))
+}
+
+/// ZAKURO_KEEP_TAPS=steps keeps a press that came and went between two steps down for that many (see Taps)
+fn kept_taps() -> Option<Taps> {
+    let steps = std::env::var_os("ZAKURO_KEEP_TAPS")?;
+    match steps.to_str().and_then(|steps| steps.parse().ok()) {
+        Some(steps @ 1..=60) => Some(Taps::new(steps)),
+        _ => {
+            log::warn!("ZAKURO_KEEP_TAPS takes a number of steps from 1 to 60, taps are not kept");
+            None
+        }
     }
 }
 
@@ -433,6 +468,16 @@ struct App {
     /// frames run to a schedule instead of one after another,
     /// so a slow one gets made up by the ones after it and the sound (made as the console runs) keeps up
     next_frame: Instant,
+    /// w/ ZAKURO_DISPLAY_PACE frames start by the display's refresh instead, once that's known
+    pace: Option<pace::DisplayPace>,
+    /// how fast the game runs against the console, as its sound was last told, 1 on the clock
+    speed: f64,
+    /// w/ ZAKURO_PRESENT_UNQUEUED every frame gets shown, behind the schedule or not
+    shows_all: bool,
+    /// w/ ZAKURO_KEEP_TAPS presses too short to still be down at a step are kept for the game to see
+    taps: Option<Taps>,
+    /// the console's buttons the controllers pressed since the step b4, for taps
+    pad_pressed: PadState,
     /// frames in a row not shown while catching up
     skipped: u32,
     /// frames shown since the title was last updated
@@ -547,6 +592,10 @@ impl ApplicationHandler for App {
         match backend {
             Ok((window, mut backend)) => {
                 log::info!("presenting with the {} backend", backend.name());
+                if self.pace.is_some() && !backend.reports_shown() {
+                    log::warn!("ZAKURO_DISPLAY_PACE needs the Vulkan presenter on a display that reports the pictures it shows, frames keep to the clock");
+                    self.pace = None;
+                }
                 backend.set_layout(self.layout.screens());
                 backend.set_second_display(self.layout.second_display());
                 backend.set_orientation(self.orientation.screen_orientation());
@@ -794,7 +843,7 @@ impl App {
         self.menus.game_settings = None;
         self.keyboard.release();
         self.paused = false;
-        self.next_frame = Instant::now();
+        self.restart_schedule();
         Ok(())
     }
 
@@ -883,7 +932,11 @@ impl App {
 
     /// takes in the controllers' buttons, a binding waiting for one takes it, and Home opens and closes the menu over the game
     fn poll_gamepads(&mut self) {
-        for button in self.gamepads.poll() {
+        let pressed = self.gamepads.poll();
+        if self.taps.is_some() {
+            self.pad_pressed = self.gamepads.console_buttons(&pressed);
+        }
+        for button in pressed {
             if let Some(index) = self.menus.rebinding_pad.take() {
                 if let Some((_, bound)) = self.settings.pad.all_mut().into_iter().nth(index) {
                     *bound = button;
@@ -1369,8 +1422,13 @@ impl App {
                 if let Some(audio) = &self.audio {
                     audio.clear();
                 }
-                self.next_frame = Instant::now();
+                self.restart_schedule();
             }
+        }
+        if !playing && self.taps.is_some() {
+            // what's pressed and touched while the game's stopped isn't for it
+            self.keyboard.take_pressed();
+            self.backend.as_ref().and_then(Backend::second_display_tapped);
         }
         if playing {
             let start = Instant::now();
@@ -1393,8 +1451,9 @@ impl App {
         // behind the schedule, showing the frame would wait on the display, so it goes unshown, a few at most
         // a presenter that doesn't wait (mailbox mode) shows them all, a game that couldn't keep up showed a fifth of its frames
         // fast forward shows them at the console's frame rate, waiting on the display for no more
+        // w/ ZAKURO_PRESENT_UNQUEUED none goes unshown, a picture that's done is shown
         let behind = Instant::now() > self.next_frame;
-        let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
+        let waits = !self.shows_all && self.backend.as_ref().is_some_and(Backend::waits_for_display);
         let unshown = if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
         if unshown {
             self.skipped += 1;
@@ -1406,6 +1465,24 @@ impl App {
             self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
             self.spent.showing.add(start.elapsed());
             self.shown += 1;
+        }
+        // w/ ZAKURO_DISPLAY_PACE the next frame starts by the display's refresh once that's known, as late b4 it as the
+        // last frames took, a frame to a refresh runs the game a touch off the console's speed, and its sound plays as fast
+        if let Some(pace) = self.pace.as_mut().filter(|_| !fast) {
+            // a frame's work ends w/ its picture handed to the display, what the second display takes after that
+            // comes out of the wait and doesn't start the frames earlier
+            let handed_over = self.backend.as_ref().and_then(Backend::handed_over).unwrap_or_else(Instant::now);
+            pace.spent(handed_over.saturating_duration_since(now));
+            if let Some(start) = pace.next_start(Instant::now()) {
+                self.next_frame = start;
+            }
+            let speed = pace.speed();
+            if (speed - self.speed).abs() > 1e-4 {
+                self.speed = speed;
+                if let Some(audio) = &self.audio {
+                    audio.set_speed(speed);
+                }
+            }
         }
 
         if self.last_title_update.elapsed() >= Duration::from_millis(500) {
@@ -1420,6 +1497,9 @@ impl App {
                     game.fps
                 );
             }
+            if let Some(tally) = self.pace.as_mut().and_then(pace::DisplayPace::tally) {
+                log::debug!(target: "zakuro::pace", "{tally}");
+            }
             if let Some(window) = &self.window {
                 let title = match &self.game {
                     Some(game) => format!("Zakuro - {} - {}", game.name, game.system.status_line()),
@@ -1433,9 +1513,25 @@ impl App {
             }
         }
 
+        // the display's report of a picture it showed comes in while waiting for the next frame, and places that frame's start
+        if let (Some(pace), Some(backend), false) = (self.pace.as_mut(), self.backend.as_mut(), fast) {
+            let wait = self.next_frame.saturating_duration_since(Instant::now()) + pace.patience();
+            if let Some((shown, newer)) = backend.wait_shown(wait) {
+                pace.shown(shown, newer as usize);
+                self.next_frame = pace.start().unwrap_or(self.next_frame);
+            }
+        }
         let now = Instant::now();
         if now < self.next_frame {
             std::thread::sleep(self.next_frame - now);
+        }
+    }
+
+    /// the next frame is due now, w/ nothing to catch up on, after a stop or fast forward
+    fn restart_schedule(&mut self) {
+        self.next_frame = Instant::now();
+        if let Some(pace) = &mut self.pace {
+            pace.restart();
         }
     }
 
@@ -1451,6 +1547,15 @@ impl App {
             // with --focus-pad, a window in front of the game keeps the controller
             None if self.options.focus_pad && !self.focused => self.keyboard.state(),
             None => self.gamepads.apply(self.keyboard.state()),
+        };
+        // w/ ZAKURO_KEEP_TAPS a press or a touch that came and went since the step b4 is still down for this one
+        let input = match (&mut self.taps, &game.replay) {
+            (Some(taps), None) => {
+                let pad = if self.options.focus_pad && !self.focused { PadState::default() } else { self.pad_pressed };
+                let touched = self.backend.as_ref().and_then(Backend::second_display_tapped);
+                taps.keep(input, self.keyboard.take_pressed() | pad, touched)
+            }
+            _ => input,
         };
         game.frame += 1;
         if let Some(recorder) = &mut game.recorder {

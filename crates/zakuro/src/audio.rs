@@ -185,6 +185,8 @@ pub struct Audio {
     /// 0 to 1, applied as samples come in
     volume: std::cell::Cell<f32>,
     stretch: std::cell::RefCell<Stretch>,
+    /// console samples per output sample at the console's own speed
+    step: f64,
     _stream: cpal::Stream,
 }
 
@@ -196,10 +198,11 @@ impl Audio {
         let supported = device.default_output_config().map_err(|e| e.to_string())?;
         let format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
+        let step = rate / config.sample_rate.0 as f64;
         let queue = Arc::new(Mutex::new(Queue {
             samples: VecDeque::new(),
             fraction: 0.0,
-            step: rate / config.sample_rate.0 as f64,
+            step,
             starved: true,
             last: [0.0; 2],
             underruns: 0,
@@ -213,7 +216,7 @@ impl Audio {
             other => return Err(format!("the output takes {other} samples, which Zakuro does not make")),
         }?;
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Audio { queue, volume: std::cell::Cell::new(1.0), stretch: std::cell::RefCell::new(Stretch::new()), _stream: stream })
+        Ok(Audio { queue, volume: std::cell::Cell::new(1.0), stretch: std::cell::RefCell::new(Stretch::new()), step, _stream: stream })
     }
 
     /// how many times the sound ran dry since the last call
@@ -234,6 +237,14 @@ impl Audio {
             queue.clear();
         }
         self.stretch.borrow_mut().clear();
+    }
+
+    /// plays the sound as much faster or slower as the game runs off the console's speed, one w/ its frames started by the
+    /// display's refresh makes a bit more sound a second, which DRIFT would only keep up w/ once more of it waits
+    pub fn set_speed(&self, speed: f64) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.step = self.step * speed;
+        }
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -508,6 +519,43 @@ mod tests {
         eprintln!("latency by second {:?}", seconds.iter().map(|ms| ms.round() as i64).collect::<Vec<_>>());
         assert!(last < first + 30.0, "behind by {first:.0} ms after 5 s and {last:.0} ms after a minute");
         assert!(most < 160.0, "up to {most:.0} ms behind");
+    }
+
+    /// how much sound waits, in the console's samples, over the last ten seconds of a minute of a game that makes sound
+    /// `speed` times as fast as the console, played `played` times as fast as the rates say
+    fn waiting_after_a_minute(speed: f64, played: f64) -> usize {
+        const CONSOLE: f64 = 32728.498;
+        const OUTPUT: f64 = 48000.0;
+        let mut queue = queue(TARGET, CONSOLE / OUTPUT * played);
+        let mut stretch = Stretch::new();
+        let tone = tone(40_000);
+        let mut at = 0;
+        let mut waiting = 0;
+        for frame in 0..3600usize {
+            let made = |frames: usize| (CONSOLE * speed * frames as f64 / 60.0) as usize;
+            let count = made(frame + 1) - made(frame);
+            let chunk: Vec<[f32; 2]> = (0..count).map(|i| tone[(at + i) % tone.len()]).collect();
+            at += count;
+            enqueue(&mut queue, &mut stretch, &chunk);
+            for _ in 0..(OUTPUT / 60.0) as usize {
+                queue.next();
+            }
+            if frame >= 3000 {
+                waiting += queue.samples.len();
+            }
+        }
+        waiting / 600
+    }
+
+    /// a frame per 60 Hz refresh runs the game 0.282% fast, played that much faster no more sound waits than on the clock
+    #[test]
+    fn sound_played_at_the_games_speed_waits_no_longer() {
+        let on_the_clock = waiting_after_a_minute(1.0, 1.0);
+        let left_to_drift = waiting_after_a_minute(1.00282, 1.0);
+        let at_its_speed = waiting_after_a_minute(1.00282, 1.00282);
+        eprintln!("samples waiting, {on_the_clock} on the clock, {left_to_drift} fast and left to drift, {at_its_speed} fast and played as fast");
+        assert!(left_to_drift > on_the_clock + 1500, "drift alone keeps up only w/ more sound waiting");
+        assert!(at_its_speed.abs_diff(on_the_clock) < 100);
     }
 
     #[test]

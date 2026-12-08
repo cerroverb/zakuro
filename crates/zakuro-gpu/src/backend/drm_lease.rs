@@ -26,19 +26,33 @@ extern "C" {
 
 /// the finger on the panel, the top bit set while it's down, x in the bits above 32 and y in the ones below
 static TOUCH: AtomicU64 = AtomicU64::new(0);
+/// where the finger last went down on the panel, the same way, till tapped takes it
+static TAPPED: AtomicU64 = AtomicU64::new(0);
 const DOWN: u64 = 1 << 63;
 
 /// called by drm_lease_touch.cpp's thread for each touch report
 #[no_mangle]
 extern "C" fn second_display_touch(down: bool, x: c_uint, y: c_uint) {
     let packed = if down { DOWN | (u64::from(x) << 32) | u64::from(y) } else { 0 };
-    TOUCH.store(packed, Ordering::Relaxed);
+    let before = TOUCH.swap(packed, Ordering::Relaxed);
+    if down && before & DOWN == 0 {
+        TAPPED.store(packed, Ordering::Relaxed);
+    }
+}
+
+/// where a finger is down, in pixels of the panel's scanout, as TOUCH and TAPPED pack it
+fn position(packed: u64) -> Option<(u32, u32)> {
+    (packed & DOWN != 0).then(|| (((packed & !DOWN) >> 32) as u32, packed as u32))
 }
 
 /// where a finger is on the panel, in pixels of its scanout
 pub(super) fn touch() -> Option<(u32, u32)> {
-    let packed = TOUCH.load(Ordering::Relaxed);
-    (packed & DOWN != 0).then(|| (((packed & !DOWN) >> 32) as u32, packed as u32))
+    position(TOUCH.load(Ordering::Relaxed))
+}
+
+/// where a finger went down on the panel since the last call, lifted again by now or not
+pub(super) fn tapped() -> Option<(u32, u32)> {
+    position(TAPPED.swap(0, Ordering::Relaxed))
 }
 
 /// asks the compositor for the panel on a thread of its own, since that can take up to two 5 s timeouts,
@@ -84,4 +98,22 @@ pub(super) fn release() {
     // safe bc it's called once per lease got, after the surface on it is gone
     unsafe { drm_lease_release() };
     TOUCH.store(0, Ordering::Relaxed);
+    TAPPED.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// a finger down and up again b4 anyone looked is still told, once, where it went down
+    #[test]
+    fn a_tap_lifted_again_is_told_once() {
+        second_display_touch(true, 100, 200);
+        second_display_touch(true, 110, 210);
+        assert_eq!(touch(), Some((110, 210)));
+        second_display_touch(false, 0, 0);
+        assert_eq!(touch(), None);
+        assert_eq!(tapped(), Some((100, 200)));
+        assert_eq!(tapped(), None);
+    }
 }

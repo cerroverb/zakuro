@@ -3,13 +3,14 @@
 use std::ffi::CStr;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use super::vulkan_overlay::OverlayPainter;
 #[cfg(drm_lease)]
-use super::vulkan_panel::{self, SecondDisplay};
+use super::vulkan_panel::{self, Outcome, Picture, SecondDisplay};
 use super::{place, GpuScreen, Overlay, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
 use crate::raster::hardware::{can_render, render_device};
 use crate::SharedDevice;
@@ -110,6 +111,13 @@ pub struct VulkanPresenter {
     shared: Option<Arc<SharedDevice>>,
     /// does a present wait for the display, like FIFO does
     waits: bool,
+    /// the wait for the display to show a picture, w/ ZAKURO_DISPLAY_PACE on a device that has it
+    present_wait: Option<ash::khr::present_wait::Device>,
+    /// the number of the picture handed to the window's swapchain last, and of the last one the display was asked about
+    present_id: u64,
+    heard_of: u64,
+    /// when the window's picture was last handed to the display, b4 the second display got its own
+    handed_over: Instant,
 
     command_pool: vk::CommandPool,
     command_buffers: Vec<vk::CommandBuffer>,
@@ -135,6 +143,9 @@ pub struct VulkanPresenter {
     /// the bottom screen on a panel of its own
     #[cfg(drm_lease)]
     second: SecondDisplay,
+    /// the panel gets a picture only when it's another than the one it has, ZAKURO_SECOND_DISPLAY_NEW_ONLY
+    #[cfg(drm_lease)]
+    new_only: bool,
 }
 
 impl VulkanPresenter {
@@ -196,11 +207,16 @@ impl VulkanPresenter {
         // so the screens it draws get shown from its images instead of copied out and back up again,
         // ZAKURO_COPY_SCREENS keeps the copies
         let copy = std::env::var_os("ZAKURO_COPY_SCREENS").is_some();
-        let swapchain_extension = [ash::khr::swapchain::NAME.as_ptr()];
+        // ZAKURO_DISPLAY_PACE starts frames by the display's refresh, which the display has to report
+        let reports = std::env::var_os("ZAKURO_DISPLAY_PACE").is_some() && reports_shown(&instance, physical_device);
+        let mut presenter_extensions = vec![ash::khr::swapchain::NAME.as_ptr()];
+        if reports {
+            presenter_extensions.extend([ash::khr::present_id::NAME.as_ptr(), ash::khr::present_wait::NAME.as_ptr()]);
+        }
         let shared = if copy || !can_render(&instance, physical_device, queue_family) {
             None
         } else {
-            render_device(&entry, &instance, physical_device, queue_family, &swapchain_extension)
+            render_device(&entry, &instance, physical_device, queue_family, &presenter_extensions)
                 .inspect_err(|error| log::warn!("could not make a device to share with the renderer, {error}"))
                 .ok()
                 .map(Arc::new)
@@ -214,11 +230,16 @@ impl VulkanPresenter {
                 let queue_info = [vk::DeviceQueueCreateInfo::default()
                     .queue_family_index(queue_family)
                     .queue_priorities(&priorities)];
-                let mut extensions = swapchain_extension.to_vec();
+                let mut extensions = presenter_extensions.clone();
                 extensions.extend(crate::instance::portability_subset(&instance, physical_device).map(CStr::as_ptr));
-                let device_info = vk::DeviceCreateInfo::default()
+                let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+                let mut present_wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+                let mut device_info = vk::DeviceCreateInfo::default()
                     .queue_create_infos(&queue_info)
                     .enabled_extension_names(&extensions);
+                if reports {
+                    device_info = device_info.push_next(&mut present_id).push_next(&mut present_wait);
+                }
                 unsafe { instance.create_device(physical_device, &device_info, None) }
                     .map_err(vk_fail("creating the device"))?
             }
@@ -228,6 +249,7 @@ impl VulkanPresenter {
         log::info!("Vulkan on {}{sharing}", name.to_string_lossy());
 
         let swapchain_device = ash::khr::swapchain::Device::new(&instance, &device);
+        let present_wait = reports.then(|| ash::khr::present_wait::Device::new(&instance, &device));
         let surface_format = choose_format(&surface_instance, physical_device, surface)?;
         let render_pass = create_render_pass(&device, surface_format.format)?;
 
@@ -402,6 +424,10 @@ impl VulkanPresenter {
             gpu_sets,
             shared: ManuallyDrop::into_inner(shared),
             waits: true,
+            present_wait,
+            present_id: 0,
+            heard_of: 0,
+            handed_over: Instant::now(),
             command_pool,
             command_buffers,
             image_available,
@@ -420,6 +446,8 @@ impl VulkanPresenter {
             stale: false,
             #[cfg(drm_lease)]
             second: SecondDisplay::new(!panel_extensions.is_empty()),
+            #[cfg(drm_lease)]
+            new_only: std::env::var_os("ZAKURO_SECOND_DISPLAY_NEW_ONLY").is_some(),
         };
 
         presenter.build_swapchain()?;
@@ -455,7 +483,10 @@ impl VulkanPresenter {
             return Ok(());
         }
 
-        let mut image_count = capabilities.min_image_count + 1;
+        // w/ ZAKURO_PRESENT_UNQUEUED no picture waits behind another, the swapchain gets the fewest images,
+        // which is all a mode that queues pictures can fill, and the mode that shows a picture soonest
+        let unqueued = std::env::var_os("ZAKURO_PRESENT_UNQUEUED").is_some();
+        let mut image_count = capabilities.min_image_count + if unqueued { 0 } else { 1 };
         if capabilities.max_image_count > 0 && image_count > capabilities.max_image_count {
             image_count = capabilities.max_image_count;
         }
@@ -473,10 +504,13 @@ impl VulkanPresenter {
             Ok("fifo") => vec![vk::PresentModeKHR::FIFO],
             Ok("immediate") => vec![vk::PresentModeKHR::IMMEDIATE],
             Ok("mailbox") => vec![vk::PresentModeKHR::MAILBOX],
+            // a picture shown at once (torn where the compositor lets it), then the newest at the refresh,
+            // then one shown at once only when it's late for its refresh
+            _ if unqueued => vec![vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO_RELAXED, vk::PresentModeKHR::FIFO],
             _ => vec![vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO],
         };
         let present_mode = wanted.into_iter().find(|mode| present_modes.contains(mode)).unwrap_or(vk::PresentModeKHR::FIFO);
-        self.waits = present_mode == vk::PresentModeKHR::FIFO;
+        self.waits = matches!(present_mode, vk::PresentModeKHR::FIFO | vk::PresentModeKHR::FIFO_RELAXED);
         if self.swapchain == vk::SwapchainKHR::null() {
             let name = |mode: vk::PresentModeKHR| match mode {
                 vk::PresentModeKHR::FIFO => "fifo".to_owned(),
@@ -518,6 +552,11 @@ impl VulkanPresenter {
 
         let images = unsafe { self.swapchain_device.get_swapchain_images(swapchain) }
             .map_err(vk_fail("getting swapchain images"))?;
+        if unqueued && old == vk::SwapchainKHR::null() {
+            log::info!("the window's swapchain has {} images, the surface takes {} at least", images.len(), capabilities.min_image_count);
+        }
+        // the pictures handed to the old swapchain aren't waited for anymore
+        self.heard_of = self.present_id;
 
         for image in images {
             let view = unsafe {
@@ -613,6 +652,59 @@ impl VulkanPresenter {
         self.waits
     }
 
+    /// when the window's picture was last handed to the display, what the second display's picture took after that isn't in it
+    pub fn handed_over(&self) -> Instant {
+        self.handed_over
+    }
+
+    /// can the display be waited on to show a picture, see wait_shown
+    pub fn reports_shown(&self) -> bool {
+        self.present_wait.is_some()
+    }
+
+    /// waits till the display shows a picture handed to it that it wasn't asked about yet, the oldest first, `timeout` at most
+    /// says when that was and how many pictures were handed over after that one, none when the time runs out first
+    /// a picture shown b4 the wait began says nothing of when, it's passed over
+    pub fn wait_shown(&mut self, timeout: Duration) -> Option<(Instant, u64)> {
+        let until = Instant::now() + timeout;
+        while self.heard_of < self.present_id {
+            let waiter = self.present_wait.as_ref()?;
+            let id = self.heard_of + 1;
+            // safe bc the swapchain is alive and this thread alone uses it
+            let shown_already = unsafe { waiter.wait_for_present(self.swapchain, id, 0) };
+            let left = until.saturating_duration_since(Instant::now());
+            let shown = match shown_already {
+                Ok(()) => {
+                    self.heard_of = id;
+                    continue;
+                }
+                Err(vk::Result::TIMEOUT) if left.is_zero() => return None,
+                // safe for the same reason
+                Err(vk::Result::TIMEOUT) => unsafe { waiter.wait_for_present(self.swapchain, id, left.as_nanos() as u64) },
+                Err(error) => Err(error),
+            };
+            return match shown {
+                Ok(()) => {
+                    self.heard_of = id;
+                    Some((Instant::now(), self.present_id - id))
+                }
+                Err(vk::Result::TIMEOUT) => None,
+                // the swapchain's on its way out, its pictures aren't waited for anymore
+                Err(vk::Result::SUBOPTIMAL_KHR | vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    self.stale = true;
+                    self.heard_of = self.present_id;
+                    None
+                }
+                Err(error) => {
+                    log::warn!("the display stopped reporting the pictures it shows, {error}");
+                    self.present_wait = None;
+                    None
+                }
+            };
+        }
+        None
+    }
+
     /// puts the bottom screen on a second display the compositor leases (a dual-screen handheld's lower panel in
     /// gamescope), the window shows the top screen alone while it's there,
     /// w/o one, or in a build w/o the lease code, the screens stay as they are
@@ -640,6 +732,15 @@ impl VulkanPresenter {
         None
     }
 
+    /// where a finger went down on the second display's bottom screen since the last call, lifted again by now or not,
+    /// for a tap shorter than a frame, None w/o one or w/o the second display
+    pub fn second_display_tapped(&self) -> Option<(u16, u16)> {
+        #[cfg(drm_lease)]
+        return self.second.panel().zip(super::drm_lease::tapped()).and_then(|(panel, at)| panel.touch(at, self.integer));
+        #[cfg(not(drm_lease))]
+        None
+    }
+
     /// how the window arranges the screens, the top one alone while the bottom one is on the second display
     fn window_arrangement(&self) -> ScreenLayout {
         if self.second_display_shown() { ScreenLayout::TopOnly } else { self.arrangement }
@@ -658,6 +759,44 @@ impl VulkanPresenter {
             device: &self.device,
             descriptor_layout: self.descriptor_layout,
         }
+    }
+
+    /// an image of the second display for the frame's picture of the bottom screen, w/o waiting for one,
+    /// none while no image is free yet (the picture goes unshown there) and, w/ ZAKURO_SECOND_DISPLAY_NEW_ONLY,
+    /// when the panel has that picture already, so only a new picture ever takes the panel's one waiting place
+    /// w/ it what the picture is and how long the panel took to answer
+    #[cfg(drm_lease)]
+    fn acquire_panel(&mut self, bottom: &ScreenImage<'_>, frame: usize) -> (Option<u32>, Option<Picture>, Duration) {
+        let picture = bottom.gpu.map(|screen| Picture { screen, filter: self.filter, integer: self.integer });
+        let Some(panel) = self.second.panel().filter(|panel| !(self.new_only && panel.has(picture))) else {
+            return (None, picture, Duration::ZERO);
+        };
+        let asked = Instant::now();
+        let image = match panel.acquire(&self.swapchain_device, frame) {
+            Ok(index) => index,
+            Err(error) => {
+                log::error!("acquiring an image of the second display: {error}");
+                self.second.lose();
+                None
+            }
+        };
+        (image, picture, asked.elapsed())
+    }
+
+    /// counts what became of the frame's picture of the bottom screen, for the panel's log
+    #[cfg(drm_lease)]
+    fn count_panel(&mut self, image_index: Option<u32>, picture: Option<Picture>, took: Duration) {
+        let new_only = self.new_only;
+        let Some(panel) = self.second.panel_mut() else { return };
+        let outcome = match image_index {
+            Some(_) => Outcome::Queued,
+            None if new_only && panel.has(picture) => Outcome::NotNew,
+            None => Outcome::LeftOut,
+        };
+        if image_index.is_some() {
+            panel.given(picture);
+        }
+        panel.count(outcome, took);
     }
 
     /// shows the panel's picture drawn this frame
@@ -955,17 +1094,8 @@ impl Presenter for VulkanPresenter {
                 .map_err(vk_fail("resetting a fence"))?;
         }
 
-        // the second display's image, w/o waiting for one, the picture goes unshown there when none is free yet
         #[cfg(drm_lease)]
-        let panel_image = match self.second.panel().map(|panel| panel.acquire(&self.swapchain_device, frame)) {
-            Some(Ok(index)) => index,
-            Some(Err(error)) => {
-                log::error!("acquiring an image of the second display: {error}");
-                self.second.lose();
-                None
-            }
-            None => None,
-        };
+        let (panel_image, panel_picture, panel_took) = self.acquire_panel(&bottom, frame);
         #[cfg(not(drm_lease))]
         let panel_image: Option<u32> = None;
 
@@ -1023,13 +1153,28 @@ impl Presenter for VulkanPresenter {
 
         let swapchains = [self.swapchain];
         let indices = [image_index];
-        let present = vk::PresentInfoKHR::default()
+        // numbered, for wait_shown to ask the display about
+        let numbers = [self.present_id + 1];
+        let mut numbered = vk::PresentIdKHR::default().present_ids(&numbers);
+        let mut present = vk::PresentInfoKHR::default()
             .wait_semaphores(&signal[..1])
             .swapchains(&swapchains)
             .image_indices(&indices);
+        if self.present_wait.is_some() {
+            self.present_id += 1;
+            present = present.push_next(&mut numbered);
+        }
         let result = unsafe { self.swapchain_device.queue_present(self.queue, &present) };
+        self.handed_over = Instant::now();
+        if result.is_err() {
+            self.heard_of = self.present_id;
+        }
         #[cfg(drm_lease)]
-        self.present_panel(panel_image, frame);
+        {
+            let asked = Instant::now();
+            self.present_panel(panel_image, frame);
+            self.count_panel(panel_image, panel_picture, panel_took + asked.elapsed());
+        }
 
         self.frame = (self.frame + 1) % FRAMES_IN_FLIGHT;
 
@@ -1171,6 +1316,33 @@ fn pick_device(
 
     best.map(|(device, family, _)| (device, family))
         .ok_or_else(|| fail("no Vulkan device can present to this window"))
+}
+
+/// can a device tell when the display showed a picture, VK_KHR_present_id and VK_KHR_present_wait
+/// logs which ways of telling a picture's time the device lists, the two frames get started by or others
+fn reports_shown(instance: &ash::Instance, physical_device: vk::PhysicalDevice) -> bool {
+    // safe bc these are queries on a GPU of the instance, w/ a chain of structs that live as long
+    let extensions = unsafe { instance.enumerate_device_extension_properties(physical_device) }.unwrap_or_default();
+    let has = |name: &CStr| extensions.iter().any(|extension| extension.extension_name_as_c_str() == Ok(name));
+    let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+    let mut present_wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
+    if has(ash::khr::present_id::NAME) && has(ash::khr::present_wait::NAME) {
+        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut present_id).push_next(&mut present_wait);
+        unsafe { instance.get_physical_device_features2(physical_device, &mut features) };
+    }
+    let reports = present_id.present_id == vk::TRUE && present_wait.present_wait == vk::TRUE;
+    let others: Vec<&str> = [ash::google::display_timing::NAME, c"VK_EXT_present_timing"]
+        .into_iter()
+        .filter(|name| has(*name))
+        .filter_map(|name| name.to_str().ok())
+        .collect();
+    let others = if others.is_empty() { String::new() } else { format!(", the GPU's driver lists {} too", others.join(" and ")) };
+    if reports {
+        log::info!("the display gets asked when it showed each picture, through VK_KHR_present_wait{others}");
+    } else {
+        log::warn!("the GPU's driver has no VK_KHR_present_wait to ask the display when it showed a picture, frames can't start by its refresh{others}");
+    }
+    reports
 }
 
 pub(super) fn choose_format(

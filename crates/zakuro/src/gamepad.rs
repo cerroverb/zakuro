@@ -59,6 +59,12 @@ impl Gamepads {
         pressed
     }
 
+    /// the console's buttons that are on the controller buttons given, the ones poll said went down, for Taps
+    pub fn console_buttons(&self, pressed: &[Button]) -> PadState {
+        let bound = self.buttons.map().into_iter().filter(|(_, bound)| pressed.contains(bound));
+        bound.fold(PadState::default(), |buttons, (button, _)| buttons | button)
+    }
+
     /// does a controller hold button down
     pub fn holding(&self, button: Button) -> bool {
         let reports = self.pro.reports();
@@ -163,5 +169,12 @@ mod tests {
         let applied = gamepads.apply(state);
         assert_eq!(applied.buttons, PadState::A);
         assert_eq!((applied.circle_x, applied.circle_y, applied.touch), (1.0, 0.0, Some((1, 2))));
+    }
+
+    #[test]
+    fn controller_buttons_that_went_down_are_the_console_buttons_they_are_bound_to() {
+        let gamepads = Gamepads::new(PadButtons { a: Button::East, start: Button::Start, ..PadButtons::default() });
+        assert_eq!(gamepads.console_buttons(&[Button::East, Button::Start, Button::Mode]), PadState::A | PadState::START);
+        assert_eq!(gamepads.console_buttons(&[]), PadState::default());
     }
 }

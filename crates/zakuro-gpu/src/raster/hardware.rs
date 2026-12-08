@@ -5044,6 +5044,7 @@ impl Hardware {
         let (top, bottom) = (((row_pixels - screen.columns) * scale) as f32, (row_pixels * scale) as f32);
         Ok(Some(crate::GpuScreen {
             view,
+            batch: screen.batch,
             area: [left / width, top / height, (right - left) / width, (bottom - top) / height],
             bounds: [(left + 0.5) / width, (top + 0.5) / height, (right - 0.5) / width, (bottom - 0.5) / height],
         }))
@@ -5926,11 +5927,19 @@ pub(crate) fn render_device(
         .dynamic_rendering(true)
         .synchronization2(true)
         .pipeline_creation_cache_control(true);
+    // a presenter that asks for the wait for a shown picture checked the device has it
+    // safe bc the caller's names are C strings
+    let waits = extra.iter().any(|&name| unsafe { std::ffi::CStr::from_ptr(name) } == ash::khr::present_wait::NAME);
+    let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+    let mut present_wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
     let mut info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queues)
         .enabled_extension_names(&extensions)
         .enabled_features(&features)
         .push_next(&mut features13);
+    if waits {
+        info = info.push_next(&mut present_id).push_next(&mut present_wait);
+    }
     if dynamic.blend {
         info = info.push_next(&mut blend_state);
     }

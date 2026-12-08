@@ -27,10 +27,12 @@ impl ScreenImage<'_> {
 
 /// a screen's picture upright in one of the renderer's images, in the general layout,
 /// the Vulkan presenter draws straight from it when both share a device
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GpuScreen {
     #[cfg(feature = "vulkan")]
     pub(crate) view: ash::vk::ImageView,
+    /// the renderer's count of the work the picture was drawn in, another picture in the same image has another
+    pub(crate) batch: u64,
     /// where the screen's pixels lie in the image as texture coords, the corner and the size,
     /// then the corners inset by half a texel, filtering stays inside those
     pub(crate) area: [f32; 4],
