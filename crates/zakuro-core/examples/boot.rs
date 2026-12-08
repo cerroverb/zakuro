@@ -179,6 +179,9 @@ fn main() {
     // reads both screens after every frame like a window showing them does, to time a run like one
     // ZAKURO_PRESENT=1, or ZAKURO_PRESENT=direct for a presenter sharing the renderer's device
     let present = std::env::var("ZAKURO_PRESENT").is_ok();
+    // ZAKURO_HASH=1 prints the buffer each screen shows after every frame and a hash of its picture, to compare what two runs show and when
+    // the picture as the GPU shows it w/ ZAKURO_PRESENT=direct, else read back at the console's resolution
+    let hash = std::env::var("ZAKURO_HASH").is_ok();
 
     // what gets typed when a title opens the software keyboard, ZAKURO_KEYBOARD=Link
     let typed = std::env::var("ZAKURO_KEYBOARD").unwrap_or_else(|_| "Zakuro".to_owned());
@@ -330,6 +333,10 @@ fn main() {
             }
         }
         frame_times.push(frame_start.elapsed());
+        if hash {
+            let [top, bottom] = SCREENS.map(|(screen, _)| shown(&mut system, screen));
+            println!("frame {executed}: top {top} bottom {bottom}");
+        }
         // taken each frame like the app does, otherwise piled up samples cost every audio frame a move of the whole queue
         let sound = system.take_audio();
         if wav.is_some() {
@@ -596,6 +603,22 @@ const SCREENS: [(zakuro_common::Screen, &str); 2] = [
     (zakuro_common::Screen::Top, "top"),
     (zakuro_common::Screen::Bottom, "bottom"),
 ];
+
+/// the buffer a screen shows and a hash of its picture
+fn shown(system: &mut zakuro_core::System, screen: zakuro_common::Screen) -> String {
+    let index = match screen {
+        zakuro_common::Screen::Top => 0,
+        zakuro_common::Screen::Bottom => 1,
+    };
+    let address = system.gpu.framebuffers[index].address_left();
+    let picture = match system.upright_screen(screen, false) {
+        Some((picture, ..)) => picture,
+        None => std::sync::Arc::new(system.read_screen(screen)),
+    };
+    // FNV-1a
+    let hash = picture.iter().fold(0xCBF2_9CE4_8422_2325u64, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0100_0000_01B3));
+    format!("0x{address:08X} {hash:016X}")
+}
 
 /// writes a screen as a PPM and returns its distinct colors
 fn save_screen(

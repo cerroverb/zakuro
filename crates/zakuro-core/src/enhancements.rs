@@ -9,6 +9,7 @@ const LIST: &str = include_str!("enhancements.txt");
 #[derive(Debug, Clone, PartialEq)]
 pub struct Enhancement {
     pub name: String,
+    /// who made it, empty for a code that isn't from the community's thread
     pub author: String,
     /// what a player should know b4 turning it on, empty if nothing
     pub note: String,
@@ -58,7 +59,10 @@ pub fn cheats(program_id: u64, build: &str, on: &[String]) -> Vec<Cheat> {
     for_title(program_id, build)
         .into_iter()
         .map(|enhancement| {
-            let credit = format!("Code by {}, from the 60 FPS thread on GBAtemp.", enhancement.author);
+            let credit = match enhancement.author.as_str() {
+                "" => String::new(),
+                author => format!("Code by {author}, from the 60 FPS thread on GBAtemp."),
+            };
             let notes = [enhancement.note, credit].into_iter().filter(|line| !line.is_empty()).collect();
             let mut cheat = Cheat::new(&enhancement.name, enhancement.lines, notes);
             cheat.builtin = true;
@@ -87,6 +91,17 @@ mod tests {
         let cheats = cheats(0x0004_0000_0008_C300, "rev2", &["60 FPS".to_owned()]);
         assert!(cheats[0].enabled && cheats[0].builtin);
         assert_eq!(cheats[0].notes.len(), 2);
+    }
+
+    /// an enhancement nobody from the thread made has its note and no credit, and is off like the others till a player turns it on
+    #[test]
+    fn an_enhancement_without_an_author_credits_nobody() {
+        let cheats = cheats(0x0004_0000_0003_5900, "rev0", &[]);
+        assert_eq!(cheats.len(), 1);
+        assert_eq!(cheats[0].name, "Early picture");
+        assert_eq!(cheats[0].notes.len(), 1);
+        assert!(cheats[0].builtin && !cheats[0].enabled);
+        assert_eq!(cheats[0].lines().len(), 7);
     }
 
     #[test]
