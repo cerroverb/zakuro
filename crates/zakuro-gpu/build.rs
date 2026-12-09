@@ -1,10 +1,10 @@
-//! builds the second panel's lease code (drm_lease/, C++) on Linux w/ the Vulkan presenter,
-//! when wayland-scanner and the wayland-client and libdrm headers are there, w/o them the second display isn't offered
+//! builds the second panel's lease code (drm_lease/, C on dslease) on Linux w/ the Vulkan presenter,
+//! when pkg-config finds wayland-client and libdrm, w/o them the second display isn't offered
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SOURCES: [&str; 4] = ["drm_lease_client.cpp", "drm_lease_dl.cpp", "drm_lease_touch.cpp", "drm_lease_window.cpp"];
+const PACKAGES: [&str; 2] = ["wayland-client", "libdrm"];
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(drm_lease)");
@@ -14,57 +14,48 @@ fn main() {
     }
     let folder = Path::new("drm_lease");
     println!("cargo:rerun-if-changed=drm_lease");
-    let generated = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let include_dirs = match headers_and_protocol(folder, &generated) {
-        Ok(dirs) => dirs,
+    let (mut include_dirs, libs) = match packages() {
+        Ok(found) => found,
         Err(missing) => {
             println!("cargo:warning=the second display is left out, {missing}");
             return;
         }
     };
+    let dslease = folder.join("dslease");
+    include_dirs.extend([dslease.join("include"), dslease.join("protocol")]);
     let mut build = cc::Build::new();
-    build.cpp(true).std("c++17").warnings(false).includes(&include_dirs);
-    for source in SOURCES {
-        build.file(folder.join(source));
+    build.std("gnu11").warnings(false).includes(&include_dirs);
+    build.file(folder.join("drm_lease.c")).file(dslease.join("protocol/drm-lease-v1-protocol.c"));
+    for source in ["dsl_kms.c", "dsl_lease.c", "dsl_rotate.c", "dsl_touch.c", "dsl_touch_thread.c"] {
+        build.file(dslease.join("src").join(source));
     }
     build.compile("drm_lease");
-    // the protocol's interfaces, C that wayland-scanner writes
-    cc::Build::new()
-        .file(generated.join("drm-lease-v1-protocol.c"))
-        .includes(&include_dirs)
-        .warnings(false)
-        .compile("drm_lease_protocol");
-    // dlopen, part of libc from glibc 2.34 on, a library of its own b4
-    println!("cargo:rustc-link-lib=dl");
+    for lib in libs {
+        println!("cargo:rustc-link-lib={lib}");
+    }
+    println!("cargo:rustc-link-lib=pthread");
     println!("cargo:rustc-cfg=drm_lease");
 }
 
-/// the include folders wayland-client's and libdrm's pkg-config files name, plus the folder the protocol's
-/// client header and interfaces get generated into
-fn headers_and_protocol(folder: &Path, generated: &Path) -> Result<Vec<PathBuf>, String> {
+/// the include folders and libraries wayland-client's and libdrm's pkg-config files name
+fn packages() -> Result<(Vec<PathBuf>, Vec<String>), String> {
     let mut dirs = Vec::new();
-    for package in ["wayland-client", "libdrm"] {
+    let mut libs = Vec::new();
+    for package in PACKAGES {
         let output = Command::new("pkg-config")
-            .args(["--cflags-only-I", package])
+            .args(["--cflags-only-I", "--libs-only-l", package])
             .output()
             .map_err(|error| format!("pkg-config could not run: {error}"))?;
         if !output.status.success() {
             return Err(format!("pkg-config finds no {package}"));
         }
-        let flags = String::from_utf8_lossy(&output.stdout).into_owned();
-        dirs.extend(flags.split_whitespace().filter_map(|flag| flag.strip_prefix("-I")).map(PathBuf::from));
-    }
-    for (kind, file) in [("client-header", "drm-lease-v1-client-protocol.h"), ("private-code", "drm-lease-v1-protocol.c")] {
-        let status = Command::new("wayland-scanner")
-            .arg(kind)
-            .arg(folder.join("drm-lease-v1.xml"))
-            .arg(generated.join(file))
-            .status()
-            .map_err(|error| format!("wayland-scanner could not run: {error}"))?;
-        if !status.success() {
-            return Err(format!("wayland-scanner {kind} failed on drm-lease-v1.xml"));
+        for flag in String::from_utf8_lossy(&output.stdout).split_whitespace() {
+            if let Some(dir) = flag.strip_prefix("-I") {
+                dirs.push(PathBuf::from(dir));
+            } else if let Some(lib) = flag.strip_prefix("-l") {
+                libs.push(lib.to_owned());
+            }
         }
     }
-    dirs.push(generated.to_path_buf());
-    Ok(dirs)
+    Ok((dirs, libs))
 }

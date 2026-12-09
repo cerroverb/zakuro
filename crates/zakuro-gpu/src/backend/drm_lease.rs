@@ -1,4 +1,4 @@
-//! the second panel's lease and its touchscreen, through drm_lease/ (Azahar's lease code, see the README there)
+//! the second panel's lease and its touchscreen, through drm_lease/ (C on dslease, MIT, see the README there)
 
 use std::ffi::{c_char, c_int, c_uint, CString};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,9 +57,9 @@ pub(super) fn request() -> mpsc::Receiver<Option<Output>> {
     answered
 }
 
-/// the lease, SECOND_SCREEN_CONNECTOR names the connector (the first internal panel offered otherwise), SECOND_SCREEN_ROTATION the degrees the picture's turned
+/// the lease, SECOND_SCREEN_CONNECTOR names the connector (the first one offered otherwise), SECOND_SCREEN_ROTATION the degrees the picture's turned
 /// counter-clockwise (the connector's panel orientation otherwise), SECOND_SCREEN_TOUCH the touchscreen (auto,
-/// a device path or name, or off)
+/// a device name, or off)
 fn acquire() -> Option<Output> {
     let setting = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
     let connector = setting("SECOND_SCREEN_CONNECTOR").and_then(|name| CString::new(name).ok());

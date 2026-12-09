@@ -2,10 +2,13 @@
 //! lower panel in gamescope), drawn on the presenter's device, so the renderer's picture of the screen gets drawn
 //! straight from its image
 //!
-//! create_surface makes the calls of CreateDrmDisplaySurface in drm_display_surface.cpp of MHGU Recomp's AArch64 Linux
-//! builds (https://github.com/cerroverb/MHGURecomp-aarch64 commit 8c10fd6, third_party/azahar-drm-lease), Azahar's
-//! code (https://github.com/virtudude/azahar branch drm-leasing commit d16299140,
-//! src/video_core/renderer_vulkan/vk_platform.cpp, GPLv2 or later), in the same order, through ash
+//! create_surface is ported through ash from Monado (https://gitlab.freedesktop.org/monado/monado, BSL-1.0, Copyright 2019
+//! Collabora, Ltd., src/xrt/compositor/main/comp_window_direct_wayland.c and comp_window_direct.c at commit 94407f66,
+//! read from the GitHub mirror shinyquagsire23/monado): the leased connector's display got and acquired w/
+//! VK_EXT_acquire_drm_display, the mode w/ the most pixels, then the highest refresh; and from vkcube
+//! (https://github.com/KhronosGroup/Vulkan-Tools, cube/cube.c demo_create_display_surface at commit f1598c17, Apache-2.0,
+//! Copyright 2015-2019 The Khronos Group Inc., Valve Corporation, LunarG, Inc.): the plane search, the alpha mode and the
+//! surface's create info
 //! the swapchain gets the panel's fewest images, as in msr2ds's panel thread
 //! (https://github.com/gminustwo/msr2ds/pull/94, runtime/second_display_lease.c), so a picture waits a refresh at most
 
@@ -122,22 +125,15 @@ impl Panel {
             acquire_drm.acquire_drm_display(physical, output.fd, display).map_err(vk_fail("vkAcquireDrmDisplayEXT"))?;
             self.display = display;
 
-            // Vulkan doesn't order the modes, so the one the lease reported gets matched
+            // Monado choose_best_vk_mode_auto
             let modes = display_instance.get_display_mode_properties(physical, display).map_err(vk_fail("listing the second display's modes"))?;
+            let pixels = |mode: &vk::DisplayModePropertiesKHR| mode.parameters.visible_region.width * mode.parameters.visible_region.height;
             let mode = modes
                 .iter()
-                .find(|mode| mode.parameters.visible_region.width == output.width && mode.parameters.visible_region.height == output.height)
-                .ok_or_else(|| fail(format!("the second display has no {}x{} mode", output.width, output.height)))?;
+                .max_by(|a, b| pixels(a).cmp(&pixels(b)).then(a.parameters.refresh_rate.cmp(&b.parameters.refresh_rate)))
+                .ok_or_else(|| fail("the second display has no mode"))?;
 
-            let displays = display_instance.get_physical_device_display_properties(physical).map_err(vk_fail("listing displays"))?;
-            let identity = displays
-                .iter()
-                .find(|properties| properties.display == display)
-                .is_some_and(|properties| properties.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY));
-            if !identity {
-                return Err(fail("the second display does not support the identity transform"));
-            }
-
+            // vkcube demo_create_display_surface from here on
             let planes = display_instance.get_physical_device_display_plane_properties(physical).map_err(vk_fail("listing display planes"))?;
             let mut plane_index = None;
             for (index, plane) in planes.iter().enumerate() {
@@ -163,7 +159,7 @@ impl Panel {
             ]
             .into_iter()
             .find(|candidate| capabilities.supported_alpha.contains(*candidate))
-            .ok_or_else(|| fail("the second display's plane advertises no alpha mode"))?;
+            .unwrap_or(vk::DisplayPlaneAlphaFlagsKHR::OPAQUE);
 
             let info = vk::DisplaySurfaceCreateInfoKHR::default()
                 .display_mode(mode.display_mode)
