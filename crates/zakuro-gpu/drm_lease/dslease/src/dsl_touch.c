@@ -29,6 +29,9 @@
 
 #define LOG(...) fprintf(stderr, "dslease: " __VA_ARGS__)
 
+/* One read takes at most this many events, so it holds at most this many input reports and changes. */
+#define EVENTS_PER_READ 32
+
 struct dsl_touch {
 	int fd;
 	bool multi_slot;
@@ -37,6 +40,9 @@ struct dsl_touch {
 	bool out_of_sync;
 	struct dsl_touch_point pending, reported;
 	int raw_x, raw_y;
+	/* the changes of the first finger not handed out yet, one per input report that changed it */
+	struct dsl_touch_point changes[EVENTS_PER_READ];
+	int change_count, next_change;
 };
 
 /* SDL_sysjoystick.c filter_entries for event nodes */
@@ -120,6 +126,18 @@ int dsl_touch_fd(const struct dsl_touch *touch)
 	return touch->fd;
 }
 
+/* The input report's state as a change, when it differs from the last one: a press and a release in two reports
+ * of one read are two changes (no source: SDL sends its events per report the same way). */
+static void queue_change(struct dsl_touch *touch)
+{
+	bool changed = touch->pending.down != touch->reported.down ||
+		       (touch->pending.down && (touch->pending.x != touch->reported.x || touch->pending.y != touch->reported.y));
+	if (!changed || touch->change_count == EVENTS_PER_READ)
+		return;
+	touch->reported = touch->pending;
+	touch->changes[touch->change_count++] = touch->reported;
+}
+
 /* SDL_EVDEV_Poll, its touchscreen cases, for slot 0: positions and contact gathered until SYN_REPORT; after
  * SYN_DROPPED everything up to the next SYN_REPORT is skipped (SDL's out_of_sync). */
 static void handle_event(struct dsl_touch *touch, const struct input_event *event)
@@ -131,6 +149,7 @@ static void handle_event(struct dsl_touch *touch, const struct input_event *even
 			if (!touch->out_of_sync) {
 				touch->pending.x = (float)(touch->raw_x - touch->min_x) / (float)touch->range_x;
 				touch->pending.y = (float)(touch->raw_y - touch->min_y) / (float)touch->range_y;
+				queue_change(touch);
 			}
 			touch->out_of_sync = false;
 		}
@@ -175,19 +194,21 @@ static void handle_event(struct dsl_touch *touch, const struct input_event *even
 
 bool dsl_touch_read(struct dsl_touch *touch, struct dsl_touch_point *point)
 {
-	struct input_event events[32];
-	ssize_t len;
-	while ((len = read(touch->fd, events, sizeof(events))) > 0) {
+	struct input_event events[EVENTS_PER_READ];
+	while (touch->next_change == touch->change_count) {
+		touch->next_change = touch->change_count = 0;
+		ssize_t len = read(touch->fd, events, sizeof(events));
+		if (len <= 0) {
+			if (len < 0 && errno != EAGAIN)
+				LOG("touchscreen read failed: %s\n", strerror(errno));
+			*point = touch->reported;
+			return false;
+		}
 		for (size_t i = 0; i < (size_t)len / sizeof(events[0]); ++i)
 			handle_event(touch, &events[i]);
 	}
-	if (len < 0 && errno != EAGAIN)
-		LOG("touchscreen read failed: %s\n", strerror(errno));
-	bool changed = touch->pending.down != touch->reported.down ||
-		       (touch->pending.down && (touch->pending.x != touch->reported.x || touch->pending.y != touch->reported.y));
-	touch->reported = touch->pending;
-	*point = touch->reported;
-	return changed;
+	*point = touch->changes[touch->next_change++];
+	return true;
 }
 
 void dsl_touch_close(struct dsl_touch *touch)

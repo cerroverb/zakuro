@@ -79,7 +79,9 @@ struct dsl_touch_point {
 /* Opens and grabs the evdev touchscreen whose name is device_name (for example "bottom_touchscreen"). */
 struct dsl_touch *dsl_touch_open(const char *device_name);
 int dsl_touch_fd(const struct dsl_touch *touch);
-/* Reads all pending events without blocking. True when the first finger's state changed since the last call. */
+/* Reads pending events without blocking and gives the first finger's next change. True with a change in *point,
+ * false when there is none left (*point is then the last state). Call it until it returns false: a quick tap whose
+ * press and release arrive together is two changes. */
 bool dsl_touch_read(struct dsl_touch *touch, struct dsl_touch_point *point);
 void dsl_touch_close(struct dsl_touch *touch);
 /* A thread that reads the touchscreen and calls fn with each change of the first finger (and a lifted finger when the

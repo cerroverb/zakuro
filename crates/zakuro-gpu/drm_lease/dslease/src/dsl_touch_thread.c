@@ -34,7 +34,7 @@ static void read_until_gone(struct dsl_touch_thread *t, struct dsl_touch *touch)
 			continue;
 		if (p.revents & (POLLERR | POLLHUP))
 			return;
-		if (dsl_touch_read(touch, &point))
+		while (dsl_touch_read(touch, &point))
 			t->fn(&point, t->data);
 	}
 }

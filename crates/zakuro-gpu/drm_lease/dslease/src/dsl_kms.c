@@ -402,16 +402,33 @@ static void page_flip_event(int fd, unsigned int frame, unsigned int sec, unsign
 	panel->flip_pending = false;
 }
 
-/* dvdhrm modeset-vsync.c modeset_draw: the fd is readable when an event waits, drmHandleEvent reads it. */
-int dsl_panel_handle_events(struct dsl_panel *panel)
+/* dvdhrm modeset-vsync.c modeset_draw: the fd is readable when an event waits, drmHandleEvent reads it. Waits up to
+ * timeout_ms for each event while a flip is pending. An fd that is closed, hung up or in error (a revoked lease) ends
+ * the wait with -ENODEV: poll reports such an fd at once, every time, and no event will come from it. */
+static int handle_flip_events(struct dsl_panel *panel, int timeout_ms)
 {
 	drmEventContext ev = {.version = 2, .page_flip_handler = page_flip_event};
 	struct pollfd pfd = {.fd = panel->fd, .events = POLLIN};
-	while (panel->flip_pending && poll(&pfd, 1, 0) > 0) {
-		if (drmHandleEvent(panel->fd, &ev) != 0)
+	while (panel->flip_pending) {
+		int ready = poll(&pfd, 1, timeout_ms);
+		if (ready == 0)
+			return 0;
+		if (ready < 0) {
+			if (errno == EINTR)
+				continue;
 			return -errno;
+		}
+		if (pfd.revents & (POLLNVAL | POLLHUP | POLLERR))
+			return -ENODEV;
+		if (drmHandleEvent(panel->fd, &ev) != 0)
+			return -EIO;
 	}
 	return 0;
+}
+
+int dsl_panel_handle_events(struct dsl_panel *panel)
+{
+	return handle_flip_events(panel, 0);
 }
 
 /* RGBA bytes to XRGB words: no source, a byte swap of R and B. */
@@ -454,10 +471,7 @@ void dsl_panel_close(struct dsl_panel *panel)
 {
 	if (!panel)
 		return;
-	drmEventContext ev = {.version = 2, .page_flip_handler = page_flip_event};
-	struct pollfd pfd = {.fd = panel->fd, .events = POLLIN};
-	while (panel->flip_pending && poll(&pfd, 1, 100) > 0)
-		drmHandleEvent(panel->fd, &ev);
+	handle_flip_events(panel, 100);
 	for (int i = 0; i < 2; i++)
 		destroy_dumb(panel->fd, &panel->bufs[i]);
 	free(panel);

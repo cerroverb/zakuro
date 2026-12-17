@@ -71,14 +71,12 @@ static void lease_fd(void *data, struct wp_drm_lease_v1 *wp_drm_lease_v1, int32_
 	lease->leased_fd = leased_fd;
 }
 
-/* Monado _lease_finished */
+/* Monado _lease_finished, without its close of the fd: a panel opened on the fd (dsl_panel_open) may still be waiting
+ * for a flip on it, and a closed fd's number can be given to another file. The fd stays the lease's until
+ * dsl_lease_release, which the caller reaches after dsl_panel_close. */
 static void lease_finished(void *data, struct wp_drm_lease_v1 *wp_drm_lease_v1)
 {
 	struct dsl_lease *lease = data;
-	if (lease->leased_fd >= 0) {
-		close(lease->leased_fd);
-		lease->leased_fd = -1;
-	}
 	lease->finished = true;
 }
 
